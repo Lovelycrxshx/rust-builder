@@ -104,7 +104,8 @@ jobs:
           done
 
           input_dir="$RUNNER_TEMP/kuro-build-secrets"
-          mkdir -m 700 -p "$input_dir"
+          mkdir -p "$input_dir"
+          chmod 700 "$input_dir"
           download_drive_file() {
             local file_id="$1"
             local destination="$2"
