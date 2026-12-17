@@ -1,0 +1,169 @@
+name: Build signed Kuro.tv APK from private Drive source
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/android-apk.yml"
+      - "ANDROID_APK_BUILD.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    if: github.ref == 'refs/heads/main'
+    name: Build and verify signed APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Check out workflow repository
+        uses: actions/checkout@v7
+
+      - name: Validate private-input configuration
+        shell: bash
+        env:
+          DRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON }}
+          SOURCE_ARCHIVE_ID: ${{ vars.KURO_SOURCE_ARCHIVE_FILE_ID }}
+          DISCORD_AAR_ID: ${{ vars.KURO_DISCORD_AAR_FILE_ID }}
+          SIGNING_KEY_ID: ${{ vars.KURO_SIGNING_KEY_FILE_ID }}
+          SIGNING_PASSWORD_ID: ${{ vars.KURO_SIGNING_PASSWORD_FILE_ID }}
+        run: |
+          set -euo pipefail
+          : "${DRIVE_SERVICE_ACCOUNT_JSON:?Add the GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON Actions secret}"
+          : "${SOURCE_ARCHIVE_ID:?Set repository variable KURO_SOURCE_ARCHIVE_FILE_ID}"
+          : "${DISCORD_AAR_ID:?Set repository variable KURO_DISCORD_AAR_FILE_ID}"
+          : "${SIGNING_KEY_ID:?Set repository variable KURO_SIGNING_KEY_FILE_ID}"
+          : "${SIGNING_PASSWORD_ID:?Set repository variable KURO_SIGNING_PASSWORD_FILE_ID}"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK tools
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK, build-tools, and NDK
+        shell: bash
+        run: |
+          : "${ANDROID_HOME:?android-actions/setup-android did not set ANDROID_HOME}"
+          set +o pipefail
+          yes | sdkmanager --licenses >/dev/null
+          set -o pipefail
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.1" \
+            "ndk;27.2.12479018"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          test -x "$ANDROID_HOME/build-tools/35.0.1/zipalign"
+          test -x "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+
+      - name: Set up Rust stable and Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+
+      # This workflow runs only on trusted pushes to main or manual dispatch.
+      # Do not add pull_request triggers: the build consumes release-signing material.
+      - name: Authenticate to Google Drive (read-only)
+        id: drive-auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/drive.readonly
+
+      - name: Download and verify private build inputs
+        shell: bash
+        env:
+          DRIVE_ACCESS_TOKEN: ${{ steps.drive-auth.outputs.access_token }}
+          SOURCE_ARCHIVE_ID: ${{ vars.KURO_SOURCE_ARCHIVE_FILE_ID }}
+          DISCORD_AAR_ID: ${{ vars.KURO_DISCORD_AAR_FILE_ID }}
+          SIGNING_KEY_ID: ${{ vars.KURO_SIGNING_KEY_FILE_ID }}
+          SIGNING_PASSWORD_ID: ${{ vars.KURO_SIGNING_PASSWORD_FILE_ID }}
+        run: |
+          set -euo pipefail
+          : "${DRIVE_ACCESS_TOKEN:?Google Drive authentication did not return an access token}"
+          for file_id in "$SOURCE_ARCHIVE_ID" "$DISCORD_AAR_ID" "$SIGNING_KEY_ID" "$SIGNING_PASSWORD_ID"; do
+            [[ "$file_id" =~ ^[A-Za-z0-9_-]+$ ]] || {
+              echo "A Google Drive file ID contains unexpected characters." >&2
+              exit 2
+            }
+          done
+
+          input_dir="$RUNNER_TEMP/kuro-build-secrets"
+          mkdir -m 700 -p "$input_dir"
+          download_drive_file() {
+            local file_id="$1"
+            local destination="$2"
+            curl --fail --silent --show-error --location --retry 3 \
+              -H "Authorization: Bearer $DRIVE_ACCESS_TOKEN" \
+              "https://www.googleapis.com/drive/v3/files/${file_id}?alt=media&supportsAllDrives=true" \
+              --output "$destination"
+            chmod 600 "$destination"
+          }
+          download_drive_file "$SOURCE_ARCHIVE_ID" "$input_dir/kuro-source.zip"
+          download_drive_file "$DISCORD_AAR_ID" "$input_dir/discord_partner_sdk.aar"
+          download_drive_file "$SIGNING_KEY_ID" "$input_dir/kuro-release.p12"
+          download_drive_file "$SIGNING_PASSWORD_ID" "$input_dir/kuro-release-password.txt"
+
+          echo "7055d44eeba6b5855c9d68102d0b786af734625a57b18d7515e01067e760a947  $input_dir/kuro-source.zip" | sha256sum --check --status
+          unzip -tq "$input_dir/kuro-source.zip"
+          unzip -tq "$input_dir/discord_partner_sdk.aar"
+          test -s "$input_dir/kuro-release.p12"
+          test -s "$input_dir/kuro-release-password.txt"
+          unzip -q "$input_dir/kuro-source.zip" -d "$GITHUB_WORKSPACE"
+          kuro_root="$GITHUB_WORKSPACE/Kuro-tv-1.6.0-Rust-Source"
+          test -x "$kuro_root/android/build.sh"
+          test -f "$kuro_root/rust-core/Cargo.lock"
+          echo "KURO_ROOT=$kuro_root" >> "$GITHUB_ENV"
+
+      - name: Cache Rust dependencies and build outputs
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Kuro-tv-1.6.0-Rust-Source/rust-core -> target
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build, sign, and verify APK
+        shell: bash
+        env:
+          KURO_DISCORD_SDK_AAR: ${{ runner.temp }}/kuro-build-secrets/discord_partner_sdk.aar
+          KEYSTORE: ${{ runner.temp }}/kuro-build-secrets/kuro-release.p12
+          SIGNING_PASSWORD_FILE: ${{ runner.temp }}/kuro-build-secrets/kuro-release-password.txt
+          OUT: ${{ runner.temp }}/kuro-build/Kuro-tv-1.6.0.apk
+        run: |
+          set -euo pipefail
+          KS_PASS="$(tr -d '\r\n' < "$SIGNING_PASSWORD_FILE")"
+          test -n "$KS_PASS" || { echo "The signing password file is empty." >&2; exit 2; }
+          printf '::add-mask::%s\n' "$KS_PASS"
+          export KS_PASS
+          mkdir -p "$(dirname "$OUT")"
+          cd "$KURO_ROOT"
+          ./android/build.sh
+
+      - name: Upload signed APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Kuro-tv-1.6.0-signed-apk
+          path: ${{ runner.temp }}/kuro-build/Kuro-tv-1.6.0.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Remove private build inputs
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/kuro-build-secrets" "$RUNNER_TEMP/kuro-build"
